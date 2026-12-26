@@ -328,6 +328,9 @@ pub fn parse_github_target(url: &str) -> Option<GitHubTarget> {
 }
 
 pub fn validate_public_http_url(url: &str) -> Result<(String, u16, IpAddr)> {
+    if url.chars().any(|c| c.is_control()) {
+        bail!("refusing URL containing control characters or newlines");
+    }
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https", r)
     } else if let Some(r) = url.strip_prefix("http://") {
@@ -585,8 +588,11 @@ pub fn format_fetch_error(url: &str, stderr: &str) -> String {
     format!("failed fetching `{url}`: {trimmed}")
 }
 
-fn escape_curl_cfg(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+fn escape_curl_cfg(s: &str) -> Result<String> {
+    if s.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        bail!("refusing control character in curl config value");
+    }
+    Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn github_token_from_env() -> Option<String> {
@@ -608,12 +614,12 @@ pub fn curl_get_text(initial_url: &str) -> Result<String> {
             IpAddr::V4(_) => format!("{host}:{port}:{ip}"),
         };
 
-        let mut cfg = format!("url = \"{}\"\n", escape_curl_cfg(&current_url));
+        let mut cfg = format!("url = \"{}\"\n", escape_curl_cfg(&current_url)?);
         if should_send_github_token(&current_url) {
             if let Some(tok) = gh_token.as_deref() {
                 cfg.push_str(&format!(
                     "header = \"Authorization: Bearer {}\"\n",
-                    escape_curl_cfg(tok)
+                    escape_curl_cfg(tok)?
                 ));
             }
         }

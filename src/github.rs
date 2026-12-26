@@ -123,7 +123,6 @@ pub fn select_inline_comments<'a>(
                 None
             }
         })
-        .take(25)
         .collect()
 }
 
@@ -239,10 +238,13 @@ pub fn post_pr_comments(ctx: &PrContext, report: &ScanReport, target_path: &Path
     }
 
     // 3. Post inline review comments only for newly flagged lines in the PR diff
-    let inline = filter_new_inline_comments(
+    let inline: Vec<_> = filter_new_inline_comments(
         select_inline_comments(&report.findings, &diff_map, target_prefix.as_deref()),
         &existing_keys,
-    );
+    )
+    .into_iter()
+    .take(25)
+    .collect();
     if !inline.is_empty() {
         let review_comments: Vec<Value> = inline
             .into_iter()
@@ -272,24 +274,31 @@ pub fn post_pr_comments(ctx: &PrContext, report: &ScanReport, target_path: &Path
     }
 
     // 4. Upsert summary PR comment (updates previous zwidth comment instead of spamming)
-    let comments_url = format!(
-        "{api_base}/repos/{}/issues/{}/comments?per_page=100",
-        ctx.repo, ctx.pr_number
-    );
-    let existing_id = gh_api_request("GET", &comments_url, &ctx.token, None)
-        .ok()
-        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
-        .and_then(|val| match val {
-            Value::Array(arr) => arr.into_iter().find_map(|c| {
-                let body = c.get("body").and_then(|b| b.as_str())?;
-                if body.contains(PR_COMMENT_MARKER) {
-                    c.get("id").and_then(|id| id.as_u64())
-                } else {
-                    None
-                }
-            }),
-            _ => None,
+    let mut existing_id: Option<u64> = None;
+    for page in 1..=3 {
+        let comments_url = format!(
+            "{api_base}/repos/{}/issues/{}/comments?per_page=100&page={page}",
+            ctx.repo, ctx.pr_number
+        );
+        let Ok(body) = gh_api_request("GET", &comments_url, &ctx.token, None) else {
+            break;
+        };
+        let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&body) else {
+            break;
+        };
+        let count = arr.len();
+        existing_id = arr.into_iter().find_map(|c| {
+            let body = c.get("body").and_then(|b| b.as_str())?;
+            if body.contains(PR_COMMENT_MARKER) {
+                c.get("id").and_then(|id| id.as_u64())
+            } else {
+                None
+            }
         });
+        if existing_id.is_some() || count < 100 {
+            break;
+        }
+    }
 
     let md = render_markdown(report);
     let summary_payload = json!({ "body": md }).to_string();
@@ -327,12 +336,12 @@ fn gh_api_request(method: &str, url: &str, token: &str, body: Option<&str>) -> R
 
     let mut config = format!(
         "header = \"Authorization: Bearer {}\"\nurl = \"{}\"\n",
-        escape_curl_cfg(token),
-        escape_curl_cfg(url)
+        escape_curl_cfg(token)?,
+        escape_curl_cfg(url)?
     );
     if let Some(b) = body {
         let tf = TempBodyFile::write(b)?;
-        config.push_str(&format!("data-binary = \"@{}\"\n", escape_curl_cfg(&tf.path_str)));
+        config.push_str(&format!("data-binary = \"@{}\"\n", escape_curl_cfg(&tf.path_str)?));
         temp_guard = Some(tf);
     }
 
@@ -375,8 +384,11 @@ fn gh_api_request(method: &str, url: &str, token: &str, body: Option<&str>) -> R
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-fn escape_curl_cfg(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
+fn escape_curl_cfg(s: &str) -> Result<String> {
+    if s.chars().any(|c| c == '\r' || c == '\n' || c == '\0') {
+        bail!("refusing control character in curl config value");
+    }
+    Ok(s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 struct TempBodyFile {

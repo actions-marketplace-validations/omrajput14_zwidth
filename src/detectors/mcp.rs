@@ -67,7 +67,7 @@ pub fn scan(file: &str, content: &str) -> Vec<Finding> {
                 if base == "npx" || base == "uvx" {
                     if let Some(args) = cfg.get("args").and_then(|v| v.as_array()) {
                         let str_args: Vec<&str> = args.iter().filter_map(|a| a.as_str()).collect();
-                        if let Some(pkg) = first_package_arg(&base, &str_args) {
+                        for pkg in package_args(&base, &str_args) {
                             if !is_local_path(pkg) && !is_pinned_package(&base, pkg) {
                                 let pkg_line = find_line_matching(&lines, server_line, pkg);
                                 let pkg_text = lines.get(pkg_line).copied().unwrap_or(line_text);
@@ -91,7 +91,7 @@ pub fn scan(file: &str, content: &str) -> Vec<Finding> {
                                     remediation: if base == "npx" {
                                         format!("Pin an explicit version, e.g. `{pkg}@<version>`.")
                                     } else {
-                                        format!("Pin an explicit version, e.g. `{pkg}==<version>`.")
+                                        format!("Pin an explicit version, e.g. `{pkg}==<version>` (or `@<commit-sha>` for git URLs).")
                                     },
                                 });
                             }
@@ -142,38 +142,110 @@ fn command_basename(cmd: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn first_package_arg<'a>(runner: &str, args: &[&'a str]) -> Option<&'a str> {
-    let mut skip_next = false;
-    for arg in args {
-        if skip_next {
-            skip_next = false;
+fn package_args<'a>(runner: &str, args: &[&'a str]) -> Vec<&'a str> {
+    let mut pkgs = Vec::new();
+    let mut has_explicit_pkg = false;
+    let mut has_from = false;
+    let mut positional: Option<&'a str> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i];
+        if arg == "--" {
+            if let Some(next) = args.get(i + 1) {
+                if positional.is_none() {
+                    positional = Some(*next);
+                }
+            }
+            break;
+        }
+        if runner == "npx" && matches!(arg, "-c" | "--call") {
+            break;
+        }
+        if let Some(val) = arg.strip_prefix("--from=") {
+            pkgs.push(val);
+            has_from = true;
+            i += 1;
             continue;
         }
-        if *arg == "--" {
+        if let Some(val) = arg.strip_prefix("--package=") {
+            pkgs.push(val);
+            has_explicit_pkg = true;
+            i += 1;
             continue;
         }
-        if matches!(*arg, "-p" | "--package" | "--from" | "--with") {
-            skip_next = true;
+        if let Some(val) = arg.strip_prefix("--with=") {
+            pkgs.push(val);
+            i += 1;
             continue;
         }
-        if runner == "npx" && matches!(*arg, "-c" | "--call") {
-            return None;
+        if arg == "--from" {
+            if let Some(next) = args.get(i + 1) {
+                pkgs.push(*next);
+                has_from = true;
+                i += 2;
+                continue;
+            }
+        }
+        if matches!(arg, "-p" | "--package") {
+            if let Some(next) = args.get(i + 1) {
+                pkgs.push(*next);
+                has_explicit_pkg = true;
+                i += 2;
+                continue;
+            }
+        }
+        if arg == "--with" {
+            if let Some(next) = args.get(i + 1) {
+                pkgs.push(*next);
+                i += 2;
+                continue;
+            }
         }
         if arg.starts_with('-') {
+            i += 1;
             continue;
         }
-        return Some(*arg);
+        if positional.is_none() {
+            positional = Some(arg);
+        }
+        i += 1;
     }
-    None
+
+    if !has_from && !has_explicit_pkg {
+        if let Some(pos) = positional {
+            pkgs.push(pos);
+        }
+    }
+
+    pkgs
 }
 
 fn is_local_path(pkg: &str) -> bool {
     pkg.starts_with('.') || pkg.starts_with('/')
 }
 
+fn is_pinned_git_url(pkg: &str) -> bool {
+    if let Some((_, rev)) = pkg.rsplit_once('@') {
+        let rev = rev.split('#').next().unwrap_or(rev);
+        (7..=40).contains(&rev.len()) && rev.chars().all(|c| c.is_ascii_hexdigit())
+    } else {
+        false
+    }
+}
+
 fn is_pinned_package(runner: &str, pkg: &str) -> bool {
+    let lower = pkg.to_ascii_lowercase();
+    if lower.starts_with("git+http://")
+        || lower.starts_with("git+https://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+    {
+        return is_pinned_git_url(pkg);
+    }
+
     if runner == "uvx" {
-        if pkg.to_ascii_lowercase().ends_with("@latest") {
+        if lower.ends_with("@latest") {
             return false;
         }
         return pkg.contains("==") || pkg.contains('@');
@@ -223,14 +295,21 @@ fn is_insecure_remote_http_url(url: &str) -> bool {
 
 fn find_line_matching(lines: &[&str], start_line: usize, needle: &str) -> usize {
     if !needle.is_empty() {
-        for (idx, line) in lines.iter().enumerate().skip(start_line) {
-            if line.contains(needle) {
-                return idx;
+        let quoted = if needle.starts_with('"') && needle.ends_with('"') {
+            needle.to_string()
+        } else {
+            format!("\"{needle}\"")
+        };
+        for pat in [quoted.as_str(), needle] {
+            for (idx, line) in lines.iter().enumerate().skip(start_line) {
+                if line.contains(pat) {
+                    return idx;
+                }
             }
-        }
-        for (idx, line) in lines.iter().enumerate().take(start_line) {
-            if line.contains(needle) {
-                return idx;
+            for (idx, line) in lines.iter().enumerate().take(start_line) {
+                if line.contains(pat) {
+                    return idx;
+                }
             }
         }
     }

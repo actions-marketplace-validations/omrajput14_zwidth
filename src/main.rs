@@ -141,9 +141,9 @@ enum Commands {
         #[arg(long)]
         rules: Option<PathBuf>,
 
-        /// Output format (pretty or json)
-        #[arg(short, long, value_enum, default_value_t = OutputFormat::Pretty)]
-        format: OutputFormat,
+        /// Output format
+        #[arg(short, long, value_enum, default_value_t = RulesFormat::Pretty)]
+        format: RulesFormat,
     },
 
     /// Scaffold starter .zwidthignore and GitHub Action workflow in the current repository
@@ -160,6 +160,13 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum RulesFormat {
+    Pretty,
+    Json,
+    Markdown,
 }
 
 #[derive(Serialize)]
@@ -323,22 +330,39 @@ fn run() -> Result<ExitCode> {
             }
             listed.sort_by(|a, b| a.id.cmp(&b.id));
 
-            if format == OutputFormat::Json {
-                println!("{}", serde_json::to_string_pretty(&listed)?);
-            } else {
-                println!("{:<8} {:<9} {:<21} {:<17} {}", "ID", "SEVERITY", "CATEGORY", "SOURCE", "NAME");
-                println!("{}", "-".repeat(90));
-                for r in &listed {
-                    println!(
-                        "{:<8} {:<9} {:<21} {:<17} {}",
-                        r.id,
-                        r.severity.as_str(),
-                        r.category.as_str(),
-                        r.source,
-                        r.name
-                    );
+            match format {
+                RulesFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&listed)?);
                 }
-                println!("\n{} active rule(s).", listed.len());
+                RulesFormat::Markdown => {
+                    println!("| ID | Severity | Category | Source | Name |");
+                    println!("| --- | --- | --- | --- | --- |");
+                    for r in &listed {
+                        println!(
+                            "| `{}` | `{}` | `{}` | `{}` | {} |",
+                            r.id,
+                            r.severity.as_str(),
+                            r.category.as_str(),
+                            r.source,
+                            r.name.replace('|', "\\|")
+                        );
+                    }
+                }
+                RulesFormat::Pretty => {
+                    println!("{:<8} {:<9} {:<21} {:<17} {}", "ID", "SEVERITY", "CATEGORY", "SOURCE", "NAME");
+                    println!("{}", "-".repeat(90));
+                    for r in &listed {
+                        println!(
+                            "{:<8} {:<9} {:<21} {:<17} {}",
+                            r.id,
+                            r.severity.as_str(),
+                            r.category.as_str(),
+                            r.source,
+                            r.name
+                        );
+                    }
+                    println!("\n{} active rule(s).", listed.len());
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
