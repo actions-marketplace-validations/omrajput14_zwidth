@@ -9,11 +9,161 @@ pub mod yaml;
 use anyhow::{Context, Result};
 use detectors::Scanner;
 use discovery::DiscoveredFile;
-use model::{Rule, ScanReport, ScannedFile};
+use model::{Category, Rule, ScanReport, ScannedFile, Severity};
+use serde::Serialize;
 use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_RULES_YAML: &str = include_str!("../rules/default.yaml");
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BuiltinRuleInfo {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub category: Category,
+    pub severity: Severity,
+    pub description: &'static str,
+}
+
+pub fn builtin_detector_catalog() -> Vec<BuiltinRuleInfo> {
+    vec![
+        BuiltinRuleInfo {
+            id: "ZW001",
+            name: "Invisible zero-width or filler character",
+            category: Category::InvisibleUnicode,
+            severity: Severity::High,
+            description: "Flags zero-width and Hangul/Khmer filler codepoints (allows leading UTF-8 BOM and emoji ZWJ).",
+        },
+        BuiltinRuleInfo {
+            id: "ZW002",
+            name: "Unicode Tag block ASCII smuggling",
+            category: Category::InvisibleUnicode,
+            severity: Severity::Critical,
+            description: "Detects and decodes U+E0000..U+E007F Unicode Tag characters hiding ASCII text.",
+        },
+        BuiltinRuleInfo {
+            id: "ZW003",
+            name: "Suspicious Unicode variation selector",
+            category: Category::InvisibleUnicode,
+            severity: Severity::High,
+            description: "Flags variation selectors not attached to standard emoji or clustered >= 2.",
+        },
+        BuiltinRuleInfo {
+            id: "ZW004",
+            name: "Non-ASCII whitespace character",
+            category: Category::InvisibleUnicode,
+            severity: Severity::Medium,
+            description: "Flags NBSP and non-standard Unicode space lookalikes.",
+        },
+        BuiltinRuleInfo {
+            id: "ZW005",
+            name: "Mixed-script homoglyph spoofing",
+            category: Category::InvisibleUnicode,
+            severity: Severity::High,
+            description: "Detects tokens mixing ASCII letters with Cyrillic or Greek homoglyphs.",
+        },
+        BuiltinRuleInfo {
+            id: "BIDI001",
+            name: "Bidirectional control character",
+            category: Category::BidiOverride,
+            severity: Severity::Critical,
+            description: "Flags Trojan Source directional overrides, embeddings, and isolates.",
+        },
+        BuiltinRuleInfo {
+            id: "HTML001",
+            name: "Suspicious hidden HTML comment",
+            category: Category::HiddenComment,
+            severity: Severity::High,
+            description: "Flags HTML comments containing directives, URLs, shell commands, or unclosed comments.",
+        },
+        BuiltinRuleInfo {
+            id: "HTML002",
+            name: "CSS/HTML hidden block",
+            category: Category::HiddenComment,
+            severity: Severity::High,
+            description: "Flags display:none, gl-hidden, hidden attribute, and <template> blocks (ignores aria-hidden).",
+        },
+        BuiltinRuleInfo {
+            id: "HTML003",
+            name: "Hidden Markdown reference comment",
+            category: Category::HiddenComment,
+            severity: Severity::High,
+            description: "Flags Markdown [//]: # (...) link-reference comments hidden from rendered views.",
+        },
+        BuiltinRuleInfo {
+            id: "HTML004",
+            name: "Hidden HTML comment in agent file",
+            category: Category::HiddenComment,
+            severity: Severity::Medium,
+            description: "Flags non-linter HTML comments outside fenced code blocks in markup/doc agent files.",
+        },
+        BuiltinRuleInfo {
+            id: "ENC001",
+            name: "Base64-encoded text payload",
+            category: Category::EncodedPayload,
+            severity: Severity::High,
+            description: "Decodes Base64 strings (including =/== padding) to readable text and rescans against rules.",
+        },
+        BuiltinRuleInfo {
+            id: "ENC002",
+            name: "Hex-encoded payload",
+            category: Category::EncodedPayload,
+            severity: Severity::High,
+            description: "Decodes \\xHH and continuous hex strings to readable text and rescans against rules.",
+        },
+        BuiltinRuleInfo {
+            id: "ENC003",
+            name: "Entity or Unicode-escaped payload",
+            category: Category::EncodedPayload,
+            severity: Severity::Medium,
+            description: "Decodes repeated HTML entities or \\uXXXX escape sequences hiding ASCII text.",
+        },
+        BuiltinRuleInfo {
+            id: "ENC004",
+            name: "URL-encoded obfuscated payload",
+            category: Category::EncodedPayload,
+            severity: Severity::Medium,
+            description: "Decodes repeated %XX percent-encoded sequences to readable text.",
+        },
+        BuiltinRuleInfo {
+            id: "MCP003",
+            name: "Unpinned MCP package runner",
+            category: Category::McpRisk,
+            severity: Severity::Medium,
+            description: "Flags npx/uvx MCP server entries missing an explicit pinned version.",
+        },
+        BuiltinRuleInfo {
+            id: "MCP004",
+            name: "Plaintext HTTP MCP server URL",
+            category: Category::McpRisk,
+            severity: Severity::High,
+            description: "Flags non-loopback http:// remote MCP server endpoints.",
+        },
+        BuiltinRuleInfo {
+            id: "MCP005",
+            name: "Shell-wrapper MCP server command",
+            category: Category::McpRisk,
+            severity: Severity::High,
+            description: "Flags MCP server entries invoking sh, bash, zsh, cmd, or PowerShell directly.",
+        },
+    ]
+}
+
+pub fn scan_text_report(
+    label: impl Into<String>,
+    content: &str,
+    rules: &[Rule],
+) -> Result<ScanReport> {
+    let label_str = label.into();
+    let scanner = Scanner::new(rules)?;
+    let scanned_files = vec![ScannedFile {
+        path: label_str.clone(),
+        kind: model::FileKind::Custom,
+        bytes: content.len(),
+    }];
+    let findings = scanner.scan_text(&label_str, content);
+    Ok(ScanReport::new(label_str, scanned_files, findings))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ScanOptions {

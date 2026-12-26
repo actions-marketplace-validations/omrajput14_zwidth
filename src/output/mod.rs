@@ -5,7 +5,7 @@ pub mod sarif;
 use crate::model::ScanReport;
 use anyhow::Result;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum OutputFormat {
     Pretty,
     Json,

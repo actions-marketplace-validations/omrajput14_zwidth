@@ -24,7 +24,7 @@ AI coding agents automatically read `AGENTS.md`, `CLAUDE.md`, `.cursor/rules/**`
 ## See It in Action
 
 ```text
-zwidth v0.1.0 — scanning `tests/fixtures/malicious` (4 agent file(s))
+zwidth v0.3.0 — scanning `tests/fixtures/malicious` (4 agent file(s))
 
 AGENTS.md
   [CRITICAL] [HTML001] Suspicious hidden HTML comment (line 5, col 1)
@@ -80,7 +80,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Scan agent files with zwidth
-        uses: omrajput14/zwidth@v0.1.0
+        uses: omrajput14/zwidth@v0.3.0
         with:
           target: "."
           fail-on: medium
@@ -120,6 +120,17 @@ jobs:
 
 ### Install
 
+**Prebuilt binaries (recommended — no Rust toolchain required):**
+Download the latest archive and `checksums.txt` for Linux (`x86_64` / `aarch64`), macOS (`aarch64` / `x86_64`), or Windows (`x86_64`) from [GitHub Releases](https://github.com/omrajput14/zwidth/releases).
+
+```bash
+# Example (macOS Apple Silicon)
+curl -fsSL https://github.com/omrajput14/zwidth/releases/latest/download/zwidth-macos-aarch64.tar.gz \
+  | tar -xz -C /usr/local/bin
+```
+
+**Via Cargo:**
+
 ```bash
 cargo install --git https://github.com/omrajput14/zwidth
 ```
@@ -135,7 +146,8 @@ cargo build --release
 ### Common Workflows
 
 ```bash
-# 1. Initialize .zwidthignore and .github/workflows/zwidth.yml in a repo
+# 1. Preview or initialize .zwidthignore and .github/workflows/zwidth.yml
+zwidth init --dry-run
 zwidth init
 
 # 2. Scan known agent, rules, skill, and MCP files in your repo
@@ -145,20 +157,38 @@ zwidth scan .
 zwidth scan --staged
 zwidth scan --diff origin/main...HEAD
 
-# 4. Pre-install check: scan a remote skill or repo BEFORE adding it
-zwidth check-url https://github.com/<owner>/<repo>/tree/main/skills/<skill-name>
+# 4. Scan stdin (before pasting an untrusted prompt or skill snippet)
+pbpaste | zwidth scan -
+
+# 5. Pre-install check: scan a remote skill or repo BEFORE adding it
+#    Export GITHUB_TOKEN to raise GitHub API limits from 60 to 5,000 req/hr
+GITHUB_TOKEN=... zwidth check-url https://github.com/<owner>/<repo>/tree/main/skills/<skill-name>
 zwidth check-url https://github.com/<owner>/<repo>
 
-# 5. Output SARIF 2.1.0 or JSON for CI pipelines
-zwidth scan . --format sarif --sarif-out zwidth.sarif
-zwidth scan . --format json --output zwidth-report.json
+# 6. Output SARIF 2.1.0 or JSON quietly for CI pipelines
+zwidth scan . --quiet --format sarif --sarif-out zwidth.sarif
+zwidth scan . --quiet --format json --output zwidth-report.json
 
-# 6. Append organization-specific YAML rules or extra ignore globs
+# 7. Inspect all active built-in + custom YAML rules
+zwidth rules
+zwidth rules --rules ./org-rules.yaml --format json
+
+# 8. Append organization-specific YAML rules or extra ignore globs
 zwidth scan . --rules ./org-rules.yaml --ignore "docs/examples/**" --fail-on high
 ```
 
-> **Tip (Pre-commit hook):** Add `zwidth scan --staged` to `.git/hooks/pre-commit` to catch hidden injections in staged agent files instantly.
->
+### Pre-Commit Framework
+
+With `zwidth` installed on your `PATH`, add to `.pre-commit-config.yaml`:
+
+```yaml
+repos:
+  - repo: https://github.com/omrajput14/zwidth
+    rev: v0.3.0
+    hooks:
+      - id: zwidth
+```
+
 > **Ignoring intentional fixtures:** Add a `.zwidthignore` file at your repo root (one glob per line, e.g. `tests/fixtures/**`). In-file comments do **not** suppress findings, preventing untrusted files from disabling the scanner.
 
 ---
@@ -203,6 +233,7 @@ Then invoke `/zwidth .` or `/zwidth https://github.com/<owner>/<repo>/tree/main/
 | `OVR001`–`OVR003` | Instruction Override | Prompt override phrases, covert/silent execution directives, safety/approval bypasses (including across line breaks) |
 | `EXF001`–`EXF003` | Exfiltration | Secret/credential access paired with outbound network tools, Markdown image/link beacons, DNS/shell command-substitution exfiltration |
 | `MCP001`–`MCP002` | Supply-Chain / MCP | Remote pipe-to-shell execution (`curl \| sh`) and unpinned `ref=HEAD` instruction fetches |
+| `MCP003`–`MCP005` | Structural MCP Audit | Unpinned `npx`/`uvx` MCP package runners, non-loopback plaintext `http://` MCP server URLs, and shell-wrapper MCP commands (`sh`, `bash`, `cmd`, `powershell`) |
 
 ### Custom YAML Rule Packs
 

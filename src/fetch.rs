@@ -4,9 +4,10 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub const DEFAULT_MAX_REMOTE_FILES: usize = 200;
 
@@ -568,8 +569,38 @@ fn is_candidate_remote_file(path: &str) -> bool {
     )
 }
 
+pub fn should_send_github_token(url: &str) -> bool {
+    url.starts_with("https://api.github.com/")
+}
+
+pub fn format_fetch_error(url: &str, stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if url.starts_with("https://api.github.com/")
+        && (trimmed.contains("403") || trimmed.contains("429"))
+    {
+        return format!(
+            "GitHub API rate limit exceeded or access denied fetching `{url}` ({trimmed}).\n  Fix: export GITHUB_TOKEN (or GH_TOKEN) to raise the GitHub API limit from 60 to 5,000 requests/hour."
+        );
+    }
+    format!("failed fetching `{url}`: {trimmed}")
+}
+
+fn escape_curl_cfg(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn github_token_from_env() -> Option<String> {
+    std::env::var("GITHUB_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("GH_TOKEN").ok().filter(|s| !s.trim().is_empty()))
+}
+
 pub fn curl_get_text(initial_url: &str) -> Result<String> {
     let mut current_url = initial_url.to_string();
+    let user_agent = format!("zwidth-scanner/{}", env!("CARGO_PKG_VERSION"));
+    let gh_token = github_token_from_env();
+
     for _hop in 0..5 {
         let (host, port, ip) = validate_public_http_url(&current_url)?;
         let resolve_arg = match ip {
@@ -577,7 +608,17 @@ pub fn curl_get_text(initial_url: &str) -> Result<String> {
             IpAddr::V4(_) => format!("{host}:{port}:{ip}"),
         };
 
-        let output = Command::new("curl")
+        let mut cfg = format!("url = \"{}\"\n", escape_curl_cfg(&current_url));
+        if should_send_github_token(&current_url) {
+            if let Some(tok) = gh_token.as_deref() {
+                cfg.push_str(&format!(
+                    "header = \"Authorization: Bearer {}\"\n",
+                    escape_curl_cfg(tok)
+                ));
+            }
+        }
+
+        let mut child = Command::new("curl")
             .args([
                 "-fsS",
                 "--max-time",
@@ -590,18 +631,30 @@ pub fn curl_get_text(initial_url: &str) -> Result<String> {
                 &resolve_arg,
                 "-D",
                 "-",
+                "-K",
+                "-",
                 "-H",
-                "User-Agent: zwidth-scanner/0.1",
+                &format!("User-Agent: {user_agent}"),
                 "-H",
                 "Accept: application/vnd.github+json, text/plain, */*",
-                &current_url,
             ])
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .context("failed to execute `curl` to fetch remote URL")?;
+
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(cfg.as_bytes())?;
+        }
+
+        let output = child
+            .wait_with_output()
+            .context("failed waiting on `curl` to fetch remote URL")?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("failed fetching `{current_url}`: {}", stderr.trim());
+            bail!("{}", format_fetch_error(&current_url, &stderr));
         }
 
         let raw = String::from_utf8(output.stdout)

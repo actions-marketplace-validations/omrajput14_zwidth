@@ -127,6 +127,66 @@ pub fn select_inline_comments<'a>(
         .collect()
 }
 
+pub fn extract_existing_inline_keys(comments_json: &str) -> HashSet<(String, usize, String)> {
+    let mut keys = HashSet::new();
+    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(comments_json) else {
+        return keys;
+    };
+    for item in items {
+        let Some(path) = item.get("path").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(line) = item
+            .get("line")
+            .and_then(|v| v.as_u64())
+            .or_else(|| item.get("original_line").and_then(|v| v.as_u64()))
+        else {
+            continue;
+        };
+        let Some(body) = item.get("body").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if let Some(rule_id) = extract_inline_rule_id(body) {
+            let norm_path = path.trim_start_matches("./").replace('\\', "/");
+            keys.insert((norm_path, line as usize, rule_id));
+        }
+    }
+    keys
+}
+
+fn extract_inline_rule_id(body: &str) -> Option<String> {
+    if let Some(rest) = body.split("<!-- zwidth-inline:").nth(1) {
+        if let Some((id, _)) = rest.split_once("-->") {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(rest) = body.split("**[zwidth]** `").nth(1) {
+        if let Some((id, _)) = rest.split_once('`') {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn filter_new_inline_comments<'a>(
+    inline: Vec<(String, &'a Finding, String)>,
+    existing: &HashSet<(String, usize, String)>,
+) -> Vec<(String, &'a Finding, String)> {
+    inline
+        .into_iter()
+        .filter(|(path, f, _)| {
+            let norm_path = path.trim_start_matches("./").replace('\\', "/");
+            !existing.contains(&(norm_path, f.location.line, f.rule_id.clone()))
+        })
+        .collect()
+}
+
 pub fn post_pr_comments(ctx: &PrContext, report: &ScanReport, target_path: &Path) -> Result<()> {
     let api_base = std::env::var("GITHUB_API_URL")
         .unwrap_or_else(|_| "https://api.github.com".to_string());
@@ -158,8 +218,31 @@ pub fn post_pr_comments(ctx: &PrContext, report: &ScanReport, target_path: &Path
         }
     }
 
-    // 2. Post inline review comments on exact flagged lines in the PR diff
-    let inline = select_inline_comments(&report.findings, &diff_map, target_prefix.as_deref());
+    // 2. Fetch existing PR review comments to deduplicate (path, line, rule_id)
+    let mut existing_keys: HashSet<(String, usize, String)> = HashSet::new();
+    for page in 1..=3 {
+        let existing_url = format!(
+            "{api_base}/repos/{}/pulls/{}/comments?per_page=100&page={page}",
+            ctx.repo, ctx.pr_number
+        );
+        let Ok(comments_json) = gh_api_request("GET", &existing_url, &ctx.token, None) else {
+            break;
+        };
+        let count = serde_json::from_str::<Value>(&comments_json)
+            .ok()
+            .and_then(|v| v.as_array().map(|a| a.len()))
+            .unwrap_or(0);
+        existing_keys.extend(extract_existing_inline_keys(&comments_json));
+        if count < 100 {
+            break;
+        }
+    }
+
+    // 3. Post inline review comments only for newly flagged lines in the PR diff
+    let inline = filter_new_inline_comments(
+        select_inline_comments(&report.findings, &diff_map, target_prefix.as_deref()),
+        &existing_keys,
+    );
     if !inline.is_empty() {
         let review_comments: Vec<Value> = inline
             .into_iter()
@@ -188,7 +271,7 @@ pub fn post_pr_comments(ctx: &PrContext, report: &ScanReport, target_path: &Path
         }
     }
 
-    // 3. Upsert summary PR comment (updates previous zwidth comment instead of spamming)
+    // 4. Upsert summary PR comment (updates previous zwidth comment instead of spamming)
     let comments_url = format!(
         "{api_base}/repos/{}/issues/{}/comments?per_page=100",
         ctx.repo, ctx.pr_number
@@ -253,6 +336,7 @@ fn gh_api_request(method: &str, url: &str, token: &str, body: Option<&str>) -> R
         temp_guard = Some(tf);
     }
 
+    let user_agent = format!("zwidth-action/{}", env!("CARGO_PKG_VERSION"));
     let mut child = Command::new("curl")
         .args([
             "-fsSL",
@@ -267,7 +351,7 @@ fn gh_api_request(method: &str, url: &str, token: &str, body: Option<&str>) -> R
             "-H",
             "X-GitHub-Api-Version: 2022-11-28",
             "-H",
-            "User-Agent: zwidth-action/0.1",
+            &format!("User-Agent: {user_agent}"),
             "-H",
             "Content-Type: application/json",
         ])

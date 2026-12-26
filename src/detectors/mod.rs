@@ -1,5 +1,6 @@
 pub mod comments;
 pub mod encoding;
+pub mod mcp;
 pub mod rules_engine;
 pub mod unicode;
 
@@ -25,6 +26,7 @@ impl Scanner {
             findings.extend(comments::scan(display_path, content));
         }
         findings.extend(encoding::scan(display_path, content));
+        findings.extend(mcp::scan(display_path, content));
         findings.extend(self.compiled_rules.scan(display_path, content));
 
         // Escalate any finding whose decoded payload triggers a higher-severity rule

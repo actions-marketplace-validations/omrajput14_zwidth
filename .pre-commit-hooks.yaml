@@ -1,0 +1,6 @@
+- id: zwidth
+  name: zwidth agent prompt-injection scanner
+  description: Scan staged AGENTS.md, CLAUDE.md, rules, skills, and MCP configs for hidden prompt injections.
+  entry: zwidth scan --staged
+  language: system
+  pass_filenames: false

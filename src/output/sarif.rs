@@ -25,6 +25,7 @@ pub fn render(report: &ScanReport) -> Result<String> {
                 "properties": {
                     "category": f.category.as_str(),
                     "severity": f.severity.as_str(),
+                    "security-severity": f.severity.sarif_security_severity(),
                     "tags": ["security", "prompt-injection", "ai-agents"]
                 }
             })
@@ -69,7 +70,7 @@ pub fn render(report: &ScanReport) -> Result<String> {
                 "driver": {
                     "name": report.tool_name,
                     "version": report.tool_version,
-                    "informationUri": "https://github.com/0mrajput/zwidth",
+                    "informationUri": "https://github.com/omrajput14/zwidth",
                     "rules": rules_json
                 }
             },
