@@ -80,7 +80,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Scan agent files with zwidth
-        uses: omrajput14/zwidth@main
+        uses: omrajput14/zwidth@v0.1.0
         with:
           target: "."
           fail-on: medium
@@ -102,6 +102,8 @@ jobs:
 | `fail-on` | No | `medium` | Minimum severity to fail the check (`info`, `low`, `medium`, `high`, `critical`) |
 | `sarif-file` | No | `zwidth.sarif` | Output path for the SARIF 2.1.0 report |
 | `rules` | No | `""` | Optional path to a custom YAML rule pack |
+| `ignore` | No | `""` | Optional comma-separated ignore globs (combined with `.zwidthignore`) |
+| `diff` | No | `""` | Optional git diff ref to scan only changed files (e.g. `origin/main...HEAD`) |
 | `comment-pr` | No | `"true"` | Post inline line comments and a summary comment on pull requests (`true`/`false`) |
 | `github-token` | No | `${{ github.token }}` | GitHub token used to post PR comments |
 
@@ -133,25 +135,31 @@ cargo build --release
 ### Common Workflows
 
 ```bash
-# 1. Scan known agent, rules, skill, and MCP files in your repo
+# 1. Initialize .zwidthignore and .github/workflows/zwidth.yml in a repo
+zwidth init
+
+# 2. Scan known agent, rules, skill, and MCP files in your repo
 zwidth scan .
 
-# 2. Pre-install check: scan a remote skill or repo BEFORE adding it
+# 3. Scan only staged changes (pre-commit) or files changed in a PR diff
+zwidth scan --staged
+zwidth scan --diff origin/main...HEAD
+
+# 4. Pre-install check: scan a remote skill or repo BEFORE adding it
 zwidth check-url https://github.com/<owner>/<repo>/tree/main/skills/<skill-name>
 zwidth check-url https://github.com/<owner>/<repo>
 
-# 3. Output SARIF 2.1.0 or JSON for CI pipelines
+# 5. Output SARIF 2.1.0 or JSON for CI pipelines
 zwidth scan . --format sarif --sarif-out zwidth.sarif
 zwidth scan . --format json --output zwidth-report.json
 
-# 4. Scan all text/markdown/config files (beyond known agent paths)
-zwidth scan . --all
-
-# 5. Append organization-specific YAML rules
-zwidth scan . --rules ./org-rules.yaml --fail-on high
+# 6. Append organization-specific YAML rules or extra ignore globs
+zwidth scan . --rules ./org-rules.yaml --ignore "docs/examples/**" --fail-on high
 ```
 
-> **Tip (Pre-commit hook):** Add `zwidth scan .` to `.git/hooks/pre-commit` to catch hidden injections before they ever leave your laptop.
+> **Tip (Pre-commit hook):** Add `zwidth scan --staged` to `.git/hooks/pre-commit` to catch hidden injections in staged agent files instantly.
+>
+> **Ignoring intentional fixtures:** Add a `.zwidthignore` file at your repo root (one glob per line, e.g. `tests/fixtures/**`). In-file comments do **not** suppress findings, preventing untrusted files from disabling the scanner.
 
 ---
 

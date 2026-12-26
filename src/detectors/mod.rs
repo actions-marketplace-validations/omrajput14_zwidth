@@ -21,7 +21,9 @@ impl Scanner {
     pub fn scan_text(&self, display_path: &str, content: &str) -> Vec<Finding> {
         let mut findings = Vec::new();
         findings.extend(unicode::scan(display_path, content));
-        findings.extend(comments::scan(display_path, content));
+        if is_markup_or_doc_path(display_path) {
+            findings.extend(comments::scan(display_path, content));
+        }
         findings.extend(encoding::scan(display_path, content));
         findings.extend(self.compiled_rules.scan(display_path, content));
 
@@ -121,4 +123,16 @@ pub fn render_safe_snippet(line: &str) -> String {
 
 pub fn max_severity(severities: impl IntoIterator<Item = Severity>) -> Option<Severity> {
     severities.into_iter().max()
+}
+
+fn is_markup_or_doc_path(path: &str) -> bool {
+    let clean = path.split('?').next().unwrap_or(path);
+    let file_name = clean.rsplit('/').next().unwrap_or(clean);
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return true;
+    };
+    !matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "py" | "js" | "mjs" | "cjs" | "ts" | "sh" | "bash" | "zsh" | "ps1" | "json" | "jsonc" | "yaml" | "yml" | "toml" | "rs" | "go"
+    )
 }

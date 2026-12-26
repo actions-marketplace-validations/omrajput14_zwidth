@@ -8,6 +8,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub const DEFAULT_MAX_REMOTE_FILES: usize = 200;
+
 #[derive(Debug, Clone)]
 pub struct FetchedFile {
     pub display_path: String,
@@ -30,13 +32,17 @@ pub enum GitHubTarget {
     },
 }
 
-pub fn fetch_url_targets(raw_url: &str, scan_all: bool) -> Result<Vec<FetchedFile>> {
+pub fn fetch_url_targets(
+    raw_url: &str,
+    scan_all: bool,
+    max_files: usize,
+) -> Result<Vec<FetchedFile>> {
     if let Some(local_path) = raw_url.strip_prefix("file://") {
         let path = PathBuf::from(local_path);
         if path.is_dir() {
-            let discovered = crate::discovery::discover_targets(&path, scan_all)?;
+            let discovered = crate::discovery::discover_targets(&path, scan_all, &[])?;
             let mut out = Vec::new();
-            for d in discovered {
+            for d in discovered.into_iter().take(max_files) {
                 if let Ok(content) = fs::read_to_string(&d.path) {
                     out.push(FetchedFile {
                         display_path: d.display_path,
@@ -60,7 +66,7 @@ pub fn fetch_url_targets(raw_url: &str, scan_all: bool) -> Result<Vec<FetchedFil
     validate_public_http_url(raw_url)?;
 
     if let Some(target) = parse_github_target(raw_url) {
-        return fetch_github_target(&target, scan_all);
+        return fetch_github_target(&target, scan_all, max_files);
     }
 
     let resolved = github_blob_to_raw(raw_url).unwrap_or_else(|| raw_url.to_string());
@@ -75,7 +81,12 @@ pub fn fetch_url_targets(raw_url: &str, scan_all: bool) -> Result<Vec<FetchedFil
     }])
 }
 
-fn fetch_github_target(target: &GitHubTarget, scan_all: bool) -> Result<Vec<FetchedFile>> {
+fn fetch_github_target(
+    target: &GitHubTarget,
+    scan_all: bool,
+    max_files: usize,
+) -> Result<Vec<FetchedFile>> {
+    let limit = max_files.max(1);
     match target {
         GitHubTarget::RepoRoot {
             owner,
@@ -98,7 +109,7 @@ fn fetch_github_target(target: &GitHubTarget, scan_all: bool) -> Result<Vec<Fetc
                     "https://api.github.com/repos/{owner}/{repo}/contents?ref={branch}"
                 );
                 let mut files = Vec::new();
-                fetch_github_contents(&api_url, "", &mut files, 0, scan_all, false)?;
+                fetch_github_contents(&api_url, "", &mut files, 0, scan_all, false, limit)?;
                 return Ok(files);
             }
 
@@ -124,19 +135,16 @@ fn fetch_github_target(target: &GitHubTarget, scan_all: bool) -> Result<Vec<Fetc
                 .unwrap_or_default();
 
             let selected = filter_github_tree_paths(&blob_paths, scan_all);
-            let mut out = Vec::with_capacity(selected.len());
-            for (rel_path, kind) in selected.into_iter().take(40) {
-                let raw_url = format!(
-                    "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{rel_path}"
+            if selected.len() > limit {
+                eprintln!(
+                    "zwidth warning: found {} matching files in {owner}/{repo}; scanning first {limit} (override with --max-files)",
+                    selected.len()
                 );
-                let content = curl_get_text(&raw_url)
-                    .with_context(|| format!("failed fetching remote file `{rel_path}`"))?;
-                out.push(FetchedFile {
-                    display_path: rel_path,
-                    kind,
-                    content,
-                });
             }
+
+            let to_fetch: Vec<(String, FileKind)> = selected.into_iter().take(limit).collect();
+            let mut out = fetch_raw_parallel(owner, repo, &branch, &to_fetch)?;
+            out.sort_by(|a, b| a.display_path.cmp(&b.display_path));
             Ok(out)
         }
         GitHubTarget::TreeSubpath {
@@ -145,18 +153,82 @@ fn fetch_github_target(target: &GitHubTarget, scan_all: bool) -> Result<Vec<Fetc
             git_ref,
             subpath,
         } => {
-            let api_url = format!(
-                "https://api.github.com/repos/{owner}/{repo}/contents/{subpath}?ref={git_ref}"
-            );
-            let mut files = Vec::new();
-            // A targeted `/tree/<ref>/<subpath>` URL explicitly points at a skill/rules subfolder.
-            fetch_github_contents(&api_url, subpath, &mut files, 0, true, true)?;
-            if files.is_empty() {
-                bail!("no scannable text files found at GitHub subpath `{subpath}`");
+            // Support branch names containing `/` (e.g. `feat/skill/skills/foo`) by trying
+            // progressively longer ref prefixes if the initial contents lookup fails.
+            let combined = format!("{git_ref}/{subpath}");
+            let segments: Vec<&str> = combined.split('/').collect();
+            let mut last_err = None;
+
+            for split_idx in 1..=segments.len().min(4) {
+                let cand_ref = segments[..split_idx].join("/");
+                let cand_sub = segments[split_idx..].join("/");
+                let api_url = if cand_sub.is_empty() {
+                    format!("https://api.github.com/repos/{owner}/{repo}/contents?ref={cand_ref}")
+                } else {
+                    format!(
+                        "https://api.github.com/repos/{owner}/{repo}/contents/{cand_sub}?ref={cand_ref}"
+                    )
+                };
+                let mut files = Vec::new();
+                match fetch_github_contents(&api_url, &cand_sub, &mut files, 0, true, true, limit) {
+                    Ok(()) => {
+                        if files.is_empty() {
+                            bail!("no scannable text files found at GitHub subpath `{subpath}`");
+                        }
+                        return Ok(files);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
             }
-            Ok(files)
+
+            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed fetching GitHub subpath `{subpath}`")))
         }
     }
+}
+
+fn fetch_raw_parallel(
+    owner: &str,
+    repo: &str,
+    branch: &str,
+    items: &[(String, FileKind)],
+) -> Result<Vec<FetchedFile>> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worker_count = items.len().min(8);
+    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Result<FetchedFile>>> =
+        std::sync::Mutex::new(Vec::with_capacity(items.len()));
+
+    std::thread::scope(|s| {
+        for _ in 0..worker_count {
+            s.spawn(|| loop {
+                let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= items.len() {
+                    break;
+                }
+                let (rel_path, kind) = &items[idx];
+                let raw_url = format!(
+                    "https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{rel_path}"
+                );
+                let res = curl_get_text(&raw_url)
+                    .with_context(|| format!("failed fetching remote file `{rel_path}`"))
+                    .map(|content| FetchedFile {
+                        display_path: rel_path.clone(),
+                        kind: *kind,
+                        content,
+                    });
+                results.lock().unwrap().push(res);
+            });
+        }
+    });
+
+    let locked = results.into_inner().unwrap();
+    let mut out = Vec::with_capacity(locked.len());
+    for item in locked {
+        out.push(item?);
+    }
+    Ok(out)
 }
 
 fn fetch_github_default_branch(owner: &str, repo: &str) -> Result<String> {
@@ -254,8 +326,6 @@ pub fn parse_github_target(url: &str) -> Option<GitHubTarget> {
     None
 }
 
-/// Validate scheme, host, and resolved IP addresses to prevent SSRF against loopback,
-/// link-local metadata services (169.254.169.254), and RFC1918/ULA private ranges.
 pub fn validate_public_http_url(url: &str) -> Result<(String, u16, IpAddr)> {
     let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
         ("https", r)
@@ -360,7 +430,6 @@ fn is_disallowed_v6(ip: Ipv6Addr) -> bool {
         || (seg0 & 0xffc0) == 0xfe80
 }
 
-/// Convert `https://github.com/<owner>/<repo>/blob/<ref>/<path>` to `raw.githubusercontent.com`.
 pub fn github_blob_to_raw(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://github.com/")?;
     let parts: Vec<&str> = rest.split('/').collect();
@@ -376,7 +445,6 @@ pub fn github_blob_to_raw(url: &str) -> Option<String> {
     None
 }
 
-/// Convert `https://github.com/<owner>/<repo>` or `/tree/<ref>/<path>` into GitHub Contents API URL.
 pub fn github_tree_to_api_url(url: &str) -> Option<String> {
     match parse_github_target(url)? {
         GitHubTarget::RepoRoot {
@@ -409,8 +477,9 @@ fn fetch_github_contents(
     depth: usize,
     scan_all: bool,
     parent_in_skill_dir: bool,
+    max_files: usize,
 ) -> Result<()> {
-    if depth > 4 || out.len() >= 40 {
+    if depth > 4 || out.len() >= max_files {
         return Ok(());
     }
     let json_text = curl_get_text(api_url)?;
@@ -433,7 +502,7 @@ fn fetch_github_contents(
     let in_skill_dir = parent_in_skill_dir || dir_has_skill_md;
 
     for item in items {
-        if out.len() >= 40 {
+        if out.len() >= max_files {
             break;
         }
         let kind_str = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
@@ -449,7 +518,15 @@ fn fetch_github_contents(
                 continue;
             }
             if let Some(sub_url) = item.get("url").and_then(|v| v.as_str()) {
-                fetch_github_contents(sub_url, &rel_path, out, depth + 1, scan_all, in_skill_dir)?;
+                fetch_github_contents(
+                    sub_url,
+                    &rel_path,
+                    out,
+                    depth + 1,
+                    scan_all,
+                    in_skill_dir,
+                    max_files,
+                )?;
             }
         } else if kind_str == "file" {
             let size = item.get("size").and_then(|v| v.as_u64()).unwrap_or(0);

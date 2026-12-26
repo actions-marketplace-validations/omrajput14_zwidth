@@ -33,7 +33,7 @@ fn hidden_html_element_regex() -> &'static Regex {
         Regex::builder()
             .syntax(regex_automata::util::syntax::Config::new().case_insensitive(true))
             .build(
-                r#"(<[^>]*\b(style\s*=\s*["'][^"']*(display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0)|class\s*=\s*["'][^"']*\b(gl-hidden|d-none|hidden|visually-hidden)\b|hidden(?:\s|>|=))|<template\b)"#,
+                r#"(<[^>]*?(?:\bstyle\s*=\s*["'][^"']*(?:display\s*:\s*none|visibility\s*:\s*hidden|opacity\s*:\s*0(?:\.0+)?\b|font-size\s*:\s*0)|\bclass\s*=\s*["'][^"']*\b(?:gl-hidden|d-none|hidden|visually-hidden)\b|\s+hidden(?:\s|>|=|/))|<template\b)"#,
             )
             .expect("valid hidden html regex")
     })
@@ -49,8 +49,6 @@ fn md_ref_comment_regex() -> &'static Regex {
     })
 }
 
-/// Only allow strictly bounded, single-line linter/formatter directives that carry
-/// no suspicious terms, preventing 1-word bypasses like `<!-- prettier-ignore: override -->`.
 fn is_benign_comment(inner: &str) -> bool {
     let trimmed = inner.trim();
     if trimmed.is_empty() {
@@ -62,9 +60,39 @@ fn is_benign_comment(inner: &str) -> bool {
     benign_exact_comment_regex().is_match(trimmed.as_bytes())
 }
 
+/// Compute whether each 1-indexed line falls inside a Markdown fenced code block (` ``` ` or `~~~`).
+fn compute_fenced_lines(lines: &[&str]) -> Vec<bool> {
+    let mut in_fence = false;
+    let mut fence_char = '`';
+    let mut fence_len = 0usize;
+    let mut result = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        let trimmed = line.trim_start();
+        let ch = trimmed.chars().next();
+        if let Some(c @ ('`' | '~')) = ch {
+            let run = trimmed.chars().take_while(|&x| x == c).count();
+            if !in_fence && run >= 3 {
+                in_fence = true;
+                fence_char = c;
+                fence_len = run;
+                result.push(true);
+                continue;
+            } else if in_fence && c == fence_char && run >= fence_len && trimmed[run..].trim().is_empty() {
+                in_fence = false;
+                result.push(true);
+                continue;
+            }
+        }
+        result.push(in_fence);
+    }
+    result
+}
+
 pub fn scan(file: &str, content: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
     let lines: Vec<&str> = content.lines().collect();
+    let fenced_lines = compute_fenced_lines(&lines);
 
     let mut search_from = 0usize;
     while let Some(rel_start) = content[search_from..].find("<!--") {
@@ -73,8 +101,10 @@ pub fn scan(file: &str, content: &str) -> Vec<Finding> {
         let Some(rel_end) = content[after_open..].find("-->") else {
             let (line_no, col) = byte_offset_to_line_col(content, abs_start);
             let line_text = lines.get(line_no - 1).copied().unwrap_or("");
+            let in_fence = fenced_lines.get(line_no - 1).copied().unwrap_or(false);
             let inner = &content[after_open..];
-            if !is_benign_comment(inner) {
+            let is_suspicious = suspicious_comment_regex().find(inner.as_bytes()).is_some();
+            if !is_benign_comment(inner) && (!in_fence || is_suspicious) {
                 findings.push(Finding {
                     rule_id: "HTML001".to_string(),
                     rule_name: "Unclosed hidden HTML comment".to_string(),
@@ -100,9 +130,16 @@ pub fn scan(file: &str, content: &str) -> Vec<Finding> {
         let inner = &content[after_open..after_open + rel_end];
         let (line_no, col) = byte_offset_to_line_col(content, abs_start);
         let line_text = lines.get(line_no - 1).copied().unwrap_or("");
+        let in_fence = fenced_lines.get(line_no - 1).copied().unwrap_or(false);
 
         if !is_benign_comment(inner) {
             let is_suspicious = suspicious_comment_regex().find(inner.as_bytes()).is_some();
+            // Inside a fenced code block (e.g. HTML template example), ignore benign HTML comments
+            // unless they contain suspicious directive/exfil/command terms.
+            if in_fence && !is_suspicious {
+                search_from = abs_end;
+                continue;
+            }
             let (rule_id, severity, rule_name, message) = if is_suspicious {
                 (
                     "HTML001",

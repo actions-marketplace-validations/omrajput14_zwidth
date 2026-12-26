@@ -8,11 +8,20 @@ pub mod yaml;
 
 use anyhow::{Context, Result};
 use detectors::Scanner;
+use discovery::DiscoveredFile;
 use model::{Rule, ScanReport, ScannedFile};
 use std::fs;
 use std::path::Path;
 
 pub const DEFAULT_RULES_YAML: &str = include_str!("../rules/default.yaml");
+
+#[derive(Debug, Clone, Default)]
+pub struct ScanOptions {
+    pub scan_all: bool,
+    pub ignore_patterns: Vec<String>,
+    pub diff_ref: Option<String>,
+    pub staged: bool,
+}
 
 pub fn load_rules(custom_rules_path: Option<&Path>) -> Result<Vec<Rule>> {
     let mut rules = yaml::parse_rules_yaml(DEFAULT_RULES_YAML)
@@ -30,9 +39,42 @@ pub fn load_rules(custom_rules_path: Option<&Path>) -> Result<Vec<Rule>> {
 }
 
 pub fn scan_path(target: &Path, scan_all: bool, rules: &[Rule]) -> Result<ScanReport> {
-    let scanner = Scanner::new(rules)?;
-    let discovered = discovery::discover_targets(target, scan_all)?;
+    scan_path_with_options(
+        target,
+        &ScanOptions {
+            scan_all,
+            ..Default::default()
+        },
+        rules,
+    )
+}
 
+pub fn scan_path_with_options(
+    target: &Path,
+    opts: &ScanOptions,
+    rules: &[Rule],
+) -> Result<ScanReport> {
+    let discovered = if opts.staged || opts.diff_ref.is_some() {
+        discovery::discover_git_targets(
+            target,
+            opts.diff_ref.as_deref(),
+            opts.staged,
+            opts.scan_all,
+            &opts.ignore_patterns,
+        )?
+    } else {
+        discovery::discover_targets(target, opts.scan_all, &opts.ignore_patterns)?
+    };
+
+    scan_discovered_files(target.to_string_lossy().to_string(), discovered, rules)
+}
+
+fn scan_discovered_files(
+    target_label: String,
+    discovered: Vec<DiscoveredFile>,
+    rules: &[Rule],
+) -> Result<ScanReport> {
+    let scanner = Scanner::new(rules)?;
     let mut scanned_files = Vec::new();
     let mut all_findings = Vec::new();
 
@@ -40,7 +82,6 @@ pub fn scan_path(target: &Path, scan_all: bool, rules: &[Rule]) -> Result<ScanRe
         let Ok(bytes) = fs::read(&file.path) else {
             continue;
         };
-        // Skip binary files containing NUL bytes
         if bytes.contains(&0) {
             continue;
         }
@@ -55,16 +96,21 @@ pub fn scan_path(target: &Path, scan_all: bool, rules: &[Rule]) -> Result<ScanRe
         all_findings.extend(scanner.scan_discovered(&file, &content));
     }
 
-    Ok(ScanReport::new(
-        target.to_string_lossy().to_string(),
-        scanned_files,
-        all_findings,
-    ))
+    Ok(ScanReport::new(target_label, scanned_files, all_findings))
 }
 
 pub fn scan_url(url: &str, scan_all: bool, rules: &[Rule]) -> Result<ScanReport> {
+    scan_url_with_limit(url, scan_all, fetch::DEFAULT_MAX_REMOTE_FILES, rules)
+}
+
+pub fn scan_url_with_limit(
+    url: &str,
+    scan_all: bool,
+    max_files: usize,
+    rules: &[Rule],
+) -> Result<ScanReport> {
     let scanner = Scanner::new(rules)?;
-    let fetched = fetch::fetch_url_targets(url, scan_all)?;
+    let fetched = fetch::fetch_url_targets(url, scan_all, max_files)?;
 
     let mut scanned_files = Vec::new();
     let mut all_findings = Vec::new();

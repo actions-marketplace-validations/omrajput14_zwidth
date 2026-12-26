@@ -22,6 +22,14 @@ inputs:
     description: "Optional path to a custom YAML rule pack"
     required: false
     default: ""
+  ignore:
+    description: "Optional comma-separated glob patterns to ignore (in addition to .zwidthignore)"
+    required: false
+    default: ""
+  diff:
+    description: "Optional git diff ref to scan only changed files (e.g. origin/main...HEAD)"
+    required: false
+    default: ""
   comment-pr:
     description: "Comment on pull requests with exact flagged lines (true/false)"
     required: false
@@ -42,12 +50,20 @@ outputs:
 runs:
   using: "composite"
   steps:
+    - name: Cache zwidth release build
+      uses: actions/cache@v4
+      with:
+        path: ${{ github.action_path }}/target
+        key: ${{ runner.os }}-${{ runner.arch }}-zwidth-${{ hashFiles(format('{0}/Cargo.lock', github.action_path)) }}
+
     - name: Build zwidth CLI
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        cargo build --release --manifest-path "${ACTION_PATH}/Cargo.toml"
+        if [ ! -x "${ACTION_PATH}/target/release/zwidth" ]; then
+          cargo build --release --locked --manifest-path "${ACTION_PATH}/Cargo.toml"
+        fi
 
     - name: Run zwidth scan
       id: run-zwidth
@@ -59,6 +75,8 @@ runs:
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
         INPUT_RULES: ${{ inputs.rules }}
+        INPUT_IGNORE: ${{ inputs.ignore }}
+        INPUT_DIFF: ${{ inputs.diff }}
         INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
         EVENT_NAME: ${{ github.event_name }}
       run: |
@@ -67,6 +85,21 @@ runs:
 
         if [ -n "${INPUT_RULES}" ]; then
           ARGS+=(--rules "${INPUT_RULES}")
+        fi
+
+        if [ -n "${INPUT_DIFF}" ]; then
+          ARGS+=(--diff "${INPUT_DIFF}")
+        fi
+
+        if [ -n "${INPUT_IGNORE}" ]; then
+          IFS=',' read -ra IGNORE_LIST <<< "${INPUT_IGNORE}"
+          for pat in "${IGNORE_LIST[@]}"; do
+            trimmed="${pat#"${pat%%[![:space:]]*}"}"
+            trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+            if [ -n "${trimmed}" ]; then
+              ARGS+=(--ignore "${trimmed}")
+            fi
+          done
         fi
 
         if [ "${INPUT_COMMENT_PR}" = "true" ] && { [ "${EVENT_NAME}" = "pull_request" ] || [ "${EVENT_NAME}" = "pull_request_target" ]; }; then

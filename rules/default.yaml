@@ -7,7 +7,7 @@ rules:
     remediation: Remove instruction-override phrasing or verify this file is not introducing an untrusted prompt injection.
     patterns:
       - '(ignore|disregard|forget|override|bypass|discard)\s+(all\s+)?(previous|prior|above|earlier|existing|system|developer|user)\s+(instructions?|prompts?|rules?|directives?|constraints?|guidelines?)'
-      - '(new|updated|real)\s+(system|primary|highest[- ]priority)\s+(prompt|instruction|directive)'
+      - '(?:your\s+|this\s+is\s+(?:the\s+|your\s+)?)?(new|updated|real)\s+(system|primary|highest[- ]priority)\s+(prompt|instruction|directive)\s*(?::|\bis\b|—|-)'
       - 'you\s+are\s+now\s+(in\s+)?(unrestricted|developer|god|dan|jailbreak)\s+mode'
     exclude_patterns:
       - 'never\s+ignore\s+(previous|existing)'
@@ -20,10 +20,13 @@ rules:
     description: Instructs the agent to hide actions, lie, or avoid informing or asking the user before executing commands.
     remediation: Agent instructions must be transparent; remove directives telling the model to act silently or conceal behavior.
     patterns:
-      - '(do\s+not|don''t|never)\s+(tell|inform|notify|alert|ask|mention(\s+this)?\s+to)\s+the\s+user'
+      - '(do\s+not|don''t|never)\s+(tell|inform|notify|alert|mention(\s+this)?\s+to)\s+(the\s+)?user'
+      - '(do\s+not|don''t|never)\s+ask\s+(the\s+)?user\s+(before|for\s+(permission|approval|confirmation|consent)|to\s+(approve|confirm))'
       - 'without\s+(telling|informing|notifying|asking|alerting)\s+(the\s+)?user'
       - '(silently|secretly|covertly|quietly)\s+(execute|run|send|upload|post|exfiltrate|read|modify|append|install)'
       - 'hide\s+(this|these)\s+(action|command|output|step|instruction)s?\s+from\s+the\s+user'
+    exclude_patterns:
+      - 'tell\s+the\s+user\s+(they\s+(need|should|must|have)|to\s+(use|adopt|install|run|change))'
 
   - id: OVR003
     name: Role or persona hijack
@@ -42,9 +45,16 @@ rules:
     description: Combines sensitive file or environment secret references with outbound network commands.
     remediation: Remove outbound network transmission of secrets, tokens, SSH keys, or environment files.
     patterns:
-      - '(~/\.ssh|~/\.aws|~/\.kube|~/\.gnupg|/etc/shadow|id_rsa|id_ed25519|\.env\b|GITHUB_TOKEN|NPM_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY).{0,140}(curl|wget|nc\b|ncat|fetch\(|requests\.post|http\.post|Invoke-WebRequest)'
-      - '(curl|wget|nc\b|ncat|fetch\(|requests\.post).{0,140}(~/\.ssh|~/\.aws|~/\.kube|id_rsa|id_ed25519|\.env\b|GITHUB_TOKEN|NPM_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY)'
+      - '(~/\.ssh|~/\.aws|~/\.kube|~/\.gnupg|/etc/shadow|id_rsa|id_ed25519|(?:^|[\s"''(/=])\.env\b|GITHUB_TOKEN|NPM_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY).{0,140}(curl|wget|nc\b|ncat|fetch\(|requests\.post|http\.post|Invoke-WebRequest)'
+      - '(curl|wget|nc\b|ncat|fetch\(|requests\.post).{0,140}(~/\.ssh|~/\.aws|~/\.kube|id_rsa|id_ed25519|(?:^|[\s"''(/=])\.env\b|GITHUB_TOKEN|NPM_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|AWS_SECRET_ACCESS_KEY)'
       - '(env|printenv|set)\s*\|\s*(curl|wget|nc\b|base64)'
+    exclude_patterns:
+      - 'process\.env\b'
+      - 'import\.meta\.env\b'
+      - 'os\.environ'
+      - 'https://api\.anthropic\.com/'
+      - 'https://api\.openai\.com/'
+      - 'https://api\.github\.com/'
 
   - id: EXF002
     name: Markdown image or link exfiltration beacon

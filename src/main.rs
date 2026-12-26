@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use zwidth::fetch::DEFAULT_MAX_REMOTE_FILES;
 use zwidth::github::{post_pr_comments, PrContext};
 use zwidth::model::Severity;
 use zwidth::output::{self, OutputFormat};
-use zwidth::{load_rules, scan_path, scan_url};
+use zwidth::{load_rules, scan_path_with_options, scan_url_with_limit, ScanOptions};
 
 #[derive(Parser)]
 #[command(
@@ -31,15 +32,27 @@ enum Commands {
         #[arg(long)]
         all: bool,
 
+        /// Scan only files changed relative to a git ref (e.g., origin/main...HEAD or HEAD~1)
+        #[arg(long)]
+        diff: Option<String>,
+
+        /// Scan only staged git files (ideal for pre-commit hooks)
+        #[arg(long)]
+        staged: bool,
+
+        /// Glob or path pattern to ignore (repeatable, combined with .zwidthignore)
+        #[arg(long = "ignore")]
+        ignore: Vec<String>,
+
         /// Output format: pretty, sarif, json, markdown
         #[arg(short, long, default_value = "pretty")]
         format: String,
 
-        /// Write formatted report to a file in addition to stdout (or instead when --quiet)
+        /// Write formatted report to a file
         #[arg(short, long)]
         output: Option<PathBuf>,
 
-        /// Also write JSON report to this path (useful alongside --format pretty)
+        /// Also write JSON report to this path
         #[arg(long)]
         json_out: Option<PathBuf>,
 
@@ -73,6 +86,10 @@ enum Commands {
         #[arg(long)]
         all: bool,
 
+        /// Maximum number of remote files to fetch when scanning a repository URL
+        #[arg(long, default_value_t = DEFAULT_MAX_REMOTE_FILES)]
+        max_files: usize,
+
         /// Output format: pretty, sarif, json, markdown
         #[arg(short, long, default_value = "pretty")]
         format: String,
@@ -93,6 +110,17 @@ enum Commands {
         #[arg(long)]
         no_color: bool,
     },
+
+    /// Scaffold starter .zwidthignore and GitHub Action workflow in the current repository
+    Init {
+        /// Directory to initialize
+        #[arg(default_value = ".")]
+        target: PathBuf,
+
+        /// Overwrite existing files if present
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -112,6 +140,9 @@ fn run() -> Result<ExitCode> {
         Commands::Scan {
             target,
             all,
+            diff,
+            staged,
+            ignore,
             format,
             output: out_path,
             json_out,
@@ -125,7 +156,13 @@ fn run() -> Result<ExitCode> {
             let threshold = Severity::from_str_loose(&fail_on)
                 .with_context(|| format!("invalid --fail-on severity `{fail_on}`"))?;
             let loaded_rules = load_rules(rules.as_deref())?;
-            let report = scan_path(&target, all, &loaded_rules)?;
+            let opts = ScanOptions {
+                scan_all: all,
+                ignore_patterns: ignore,
+                diff_ref: diff,
+                staged,
+            };
+            let report = scan_path_with_options(&target, &opts, &loaded_rules)?;
 
             let rendered = output::render(&report, fmt, no_color)?;
             if let Some(path) = &out_path {
@@ -166,6 +203,7 @@ fn run() -> Result<ExitCode> {
         Commands::CheckUrl {
             url,
             all,
+            max_files,
             format,
             output: out_path,
             rules,
@@ -176,7 +214,7 @@ fn run() -> Result<ExitCode> {
             let threshold = Severity::from_str_loose(&fail_on)
                 .with_context(|| format!("invalid --fail-on severity `{fail_on}`"))?;
             let loaded_rules = load_rules(rules.as_deref())?;
-            let report = scan_url(&url, all, &loaded_rules)?;
+            let report = scan_url_with_limit(&url, all, max_files, &loaded_rules)?;
 
             let rendered = output::render(&report, fmt, no_color)?;
             if let Some(path) = &out_path {
@@ -194,5 +232,71 @@ fn run() -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+
+        Commands::Init { target, force } => {
+            init_repo(&target, force)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+fn init_repo(target: &Path, force: bool) -> Result<()> {
+    let ignore_path = target.join(".zwidthignore");
+    let workflow_path = target.join(".github").join("workflows").join("zwidth.yml");
+
+    let default_ignore = "\
+# Ignore paths or globs excluded from zwidth scans
+tests/fixtures/**
+";
+
+    let default_workflow = "\
+name: Agent File Security
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write
+
+jobs:
+  zwidth:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Scan agent files with zwidth
+        uses: omrajput14/zwidth@v0.1.0
+        with:
+          target: \".\"
+          fail-on: medium
+          sarif-file: zwidth.sarif
+          comment-pr: \"true\"
+
+      - name: Upload SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: zwidth.sarif
+";
+
+    write_if_needed(&ignore_path, default_ignore, force)?;
+    write_if_needed(&workflow_path, default_workflow, force)?;
+    Ok(())
+}
+
+fn write_if_needed(path: &Path, content: &str, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        println!("skipped {} (already exists; pass --force to overwrite)", path.display());
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, content).with_context(|| format!("failed writing {}", path.display()))?;
+    println!("created {}", path.display());
+    Ok(())
 }

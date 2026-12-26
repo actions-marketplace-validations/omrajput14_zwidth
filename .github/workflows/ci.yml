@@ -20,5 +20,5 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked
 
-      - name: Dogfood zwidth on its own skill
-        run: ./target/release/zwidth scan skills/zwidth --no-color
+      - name: Dogfood zwidth across repository (using .zwidthignore)
+        run: ./target/release/zwidth scan . --no-color
