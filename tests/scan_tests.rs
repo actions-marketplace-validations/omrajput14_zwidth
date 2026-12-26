@@ -243,6 +243,7 @@ fn pr_diff_patch_parser_and_subdir_target_select_exact_flagged_lines() {
 
     let md = output::render(&report, OutputFormat::Markdown, true).expect("md");
     assert!(md.contains("AGENTS.md:5"));
+    assert!(md.contains("https://github.com/omrajput14/zwidth"));
 }
 
 #[test]

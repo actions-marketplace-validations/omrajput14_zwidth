@@ -12,6 +12,10 @@ pub fn render_markdown(report: &ScanReport) -> String {
             "### ✅ zwidth: No hidden injections found\n\nScanned **{}** agent file(s) in `{}` with 0 findings.\n",
             report.summary.total_files, report.target
         ));
+        out.push_str(&format!(
+            "\n---\n*Scanned with [zwidth](https://github.com/omrajput14/zwidth) v{} — deterministic, offline agent-file scanner.*\n",
+            report.tool_version
+        ));
         return out;
     }
 
@@ -48,6 +52,10 @@ pub fn render_markdown(report: &ScanReport) -> String {
         out.push('\n');
     }
     out.push_str("</details>\n");
+    out.push_str(&format!(
+        "\n---\n*Scanned with [zwidth](https://github.com/omrajput14/zwidth) v{} — deterministic, offline agent-file scanner.*\n",
+        report.tool_version
+    ));
     out
 }
 
