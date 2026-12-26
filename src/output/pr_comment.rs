@@ -51,16 +51,34 @@ pub fn render_markdown(report: &ScanReport) -> String {
     out
 }
 
+pub fn safe_code_fence(snippet: &str) -> String {
+    let mut max_tilde_run = 0usize;
+    let mut cur = 0usize;
+    for ch in snippet.chars() {
+        if ch == '~' {
+            cur += 1;
+            if cur > max_tilde_run {
+                max_tilde_run = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    let len = max_tilde_run.saturating_add(1).max(4);
+    "~".repeat(len)
+}
+
 pub fn render_inline_comment(f: &Finding) -> String {
+    let fence = safe_code_fence(&f.snippet);
     let mut out = format!(
-        "**[zwidth]** `{}` (`{}` — **{}**) at line {}:\n\n{}",
-        f.rule_id,
+        "<!-- zwidth-inline:{id} -->\n**[zwidth]** `{id}` (`{}` — **{}**) at line {}:\n\n{}",
         f.rule_name,
         f.severity.as_str().to_uppercase(),
         f.location.line,
-        f.message
+        f.message,
+        id = f.rule_id
     );
-    out.push_str(&format!("\n\n```text\n{}\n```", f.snippet));
+    out.push_str(&format!("\n\n{fence}text\n{}\n{fence}", f.snippet));
     if let Some(decoded) = &f.decoded_preview {
         out.push_str(&format!("\n\n**Decoded payload:** `{}`", decoded.replace('`', "'")));
     }

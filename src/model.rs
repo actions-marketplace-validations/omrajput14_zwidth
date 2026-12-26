@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Info,
@@ -38,6 +38,16 @@ impl Severity {
             Self::Critical | Self::High => "error",
             Self::Medium => "warning",
             Self::Low | Self::Info => "note",
+        }
+    }
+
+    pub fn sarif_security_severity(&self) -> &'static str {
+        match self {
+            Self::Critical => "9.0",
+            Self::High => "7.5",
+            Self::Medium => "5.0",
+            Self::Low => "2.5",
+            Self::Info => "1.0",
         }
     }
 }

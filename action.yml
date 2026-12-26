@@ -50,18 +50,116 @@ outputs:
 runs:
   using: "composite"
   steps:
+    - name: Compute action cache key
+      id: action-cache-key
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ACTION_REF: ${{ github.action_ref }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        HASH=""
+        if command -v git >/dev/null 2>&1 && git -C "${ACTION_PATH}" rev-parse HEAD >/dev/null 2>&1; then
+          HASH="$(git -C "${ACTION_PATH}" rev-parse HEAD)"
+        elif command -v sha256sum >/dev/null 2>&1; then
+          HASH="$(find "${ACTION_PATH}/src" "${ACTION_PATH}/rules" "${ACTION_PATH}/Cargo.toml" "${ACTION_PATH}/Cargo.lock" -type f | sort | xargs sha256sum | sha256sum | awk '{print $1}')"
+        elif command -v shasum >/dev/null 2>&1; then
+          HASH="$(find "${ACTION_PATH}/src" "${ACTION_PATH}/rules" "${ACTION_PATH}/Cargo.toml" "${ACTION_PATH}/Cargo.lock" -type f | sort | xargs shasum -a 256 | shasum -a 256 | awk '{print $1}')"
+        else
+          HASH="no-hash"
+        fi
+        echo "key=${RUNNER_OS_NAME}-${RUNNER_ARCH_NAME}-zwidth-${ACTION_REF}-${HASH}" >> "$GITHUB_OUTPUT"
+
     - name: Cache zwidth release build
       uses: actions/cache@v4
       with:
         path: ${{ github.action_path }}/target
-        key: ${{ runner.os }}-${{ runner.arch }}-zwidth-${{ hashFiles(format('{0}/Cargo.lock', github.action_path)) }}
+        key: ${{ steps.action-cache-key.outputs.key }}
 
-    - name: Build zwidth CLI
+    - name: Download prebuilt zwidth binary (if available)
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        ACTION_REF: ${{ github.action_ref }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        BIN_DIR="${ACTION_PATH}/target/release"
+        BIN="${BIN_DIR}/zwidth"
+        if [ -x "${BIN}" ] || [ -x "${BIN_DIR}/zwidth.exe" ]; then
+          exit 0
+        fi
+
+        if [[ "${ACTION_REF}" != v* ]]; then
+          exit 0
+        fi
+
+        case "${RUNNER_OS_NAME}" in
+          Linux) OS_TAG="linux" ;;
+          macOS) OS_TAG="macos" ;;
+          Windows) OS_TAG="windows" ;;
+          *) exit 0 ;;
+        esac
+
+        case "${RUNNER_ARCH_NAME}" in
+          X64) ARCH_TAG="x86_64" ;;
+          ARM64) ARCH_TAG="aarch64" ;;
+          *) exit 0 ;;
+        esac
+
+        if [ "${OS_TAG}" = "windows" ]; then
+          ASSET="zwidth-${OS_TAG}-${ARCH_TAG}.zip"
+        else
+          ASSET="zwidth-${OS_TAG}-${ARCH_TAG}.tar.gz"
+        fi
+
+        BASE_URL="https://github.com/omrajput14/zwidth/releases/download/${ACTION_REF}"
+        TMP_DIR=$(mktemp -d)
+        trap 'rm -rf "${TMP_DIR}"' EXIT
+
+        if curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMP_DIR}/${ASSET}" \
+           && curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"; then
+          MATCH=$(grep -E "  ${ASSET}\$" "${TMP_DIR}/checksums.txt" || grep -E " ${ASSET}\$" "${TMP_DIR}/checksums.txt" || true)
+          if [ -z "${MATCH}" ]; then
+            echo "zwidth warning: checksum entry for ${ASSET} not found; falling back to source build."
+            exit 0
+          fi
+
+          (
+            cd "${TMP_DIR}"
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s\n' "${MATCH}" | sha256sum -c -
+            elif command -v shasum >/dev/null 2>&1; then
+              printf '%s\n' "${MATCH}" | shasum -a 256 -c -
+            else
+              echo "zwidth warning: no sha256 tool available; falling back to source build."
+              exit 1
+            fi
+          ) || {
+            echo "zwidth warning: checksum verification failed for ${ASSET}; falling back to source build."
+            exit 0
+          }
+
+          mkdir -p "${BIN_DIR}"
+          if [ "${OS_TAG}" = "windows" ]; then
+            unzip -q -o "${TMP_DIR}/${ASSET}" -d "${BIN_DIR}"
+          else
+            tar -xzf "${TMP_DIR}/${ASSET}" -C "${BIN_DIR}"
+            chmod +x "${BIN}"
+          fi
+          echo "Installed prebuilt ${ASSET} (${ACTION_REF})."
+        else
+          echo "Prebuilt binary ${ASSET} not available for ${ACTION_REF}; falling back to cargo build."
+        fi
+
+    - name: Build zwidth CLI (fallback)
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
       run: |
-        if [ ! -x "${ACTION_PATH}/target/release/zwidth" ]; then
+        if [ ! -x "${ACTION_PATH}/target/release/zwidth" ] && [ ! -x "${ACTION_PATH}/target/release/zwidth.exe" ]; then
           cargo build --release --locked --manifest-path "${ACTION_PATH}/Cargo.toml"
         fi
 
@@ -80,8 +178,13 @@ runs:
         INPUT_COMMENT_PR: ${{ inputs.comment-pr }}
         EVENT_NAME: ${{ github.event_name }}
       run: |
-        BIN="${ACTION_PATH}/target/release/zwidth"
-        ARGS=(scan "${INPUT_TARGET}" --format pretty --no-color --json-out zwidth-report.json --sarif-out "${INPUT_SARIF_FILE}" --fail-on "${INPUT_FAIL_ON}")
+        if [ -x "${ACTION_PATH}/target/release/zwidth" ]; then
+          BIN="${ACTION_PATH}/target/release/zwidth"
+        else
+          BIN="${ACTION_PATH}/target/release/zwidth.exe"
+        fi
+
+        ARGS=(scan "${INPUT_TARGET}" --format pretty --no-color --sarif-out "${INPUT_SARIF_FILE}" --github-output "${GITHUB_OUTPUT}" --fail-on "${INPUT_FAIL_ON}")
 
         if [ -n "${INPUT_RULES}" ]; then
           ARGS+=(--rules "${INPUT_RULES}")
@@ -106,16 +209,4 @@ runs:
           ARGS+=(--comment-pr)
         fi
 
-        set +e
         "${BIN}" "${ARGS[@]}"
-        EXIT_CODE=$?
-        set -e
-
-        if [ -f zwidth-report.json ]; then
-          COUNT=$(python3 -c 'import json; d=json.load(open("zwidth-report.json")); print(d["summary"]["total_findings"])')
-        else
-          COUNT=0
-        fi
-        echo "findings_count=${COUNT}" >> "$GITHUB_OUTPUT"
-
-        exit "${EXIT_CODE}"
